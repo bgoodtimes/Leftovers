@@ -26,13 +26,14 @@
 
 addon.name    = 'leftovers'
 addon.author  = 'bgoodtimes'
-addon.version = '1.0'
+addon.version = '1.1'
 addon.desc    = 'Lists what you can craft from the items your characters already have.'
 
 require('common')
 local bit = require('bit')
 local imgui = require('imgui')
 local settings = require('settings')
+local keyitems = require('libs.keyitems')
 local recipesBySkill = require('data.recipesBySkill')
 
 local BATCH      = 200     -- recipes compared per frame, at most...
@@ -105,13 +106,13 @@ local result = nil             -- the last finished one
 local group = 'ready'
 local page = 1
 local view = nil               -- [groupKey] = filtered + sorted rows, nil = rebuild
+local viewKeys = nil           -- key item list version it was built with
 local note = nil               -- one-line problem shown under the button
 
 local loading = false          -- zoning / logging in: the bags are still arriving
 local loadT, finishT = 0, nil
 local bagPacketT = nil         -- os.clock() of the last bag change not yet looked at
 local sigCheckT = 0
-local kiTables = {}            -- [tableIndex] = 64-byte string of owned key item bits
 
 --------------------------------------------------------------------------------
 -- small helpers
@@ -162,17 +163,6 @@ local function SkillLevel(i)
         return AshitaCore:GetMemoryManager():GetPlayer():GetCraftSkill(i):GetSkill()
     end)
     return ok and tonumber(v) or 0
-end
-
--- the game's own table first, then the lists the server sends (packet 0x055)
-local function HasKeyItem(id)
-    local ok, has = pcall(function()
-        return AshitaCore:GetMemoryManager():GetPlayer():HasKeyItem(id)
-    end)
-    if ok and has == true then return true end
-    local t = kiTables[math.floor(id / 512)]
-    local b = t ~= nil and t:byte(math.floor((id % 512) / 8) + 1) or nil
-    return b ~= nil and bit.band(bit.rshift(b, id % 8), 1) == 1
 end
 
 -- have the bags finished arriving since the last zone / login?
@@ -330,9 +320,9 @@ end
 
 local function Able(r)
     for i, level in ipairs(r.skills) do
-        if level > 0 and job.skills[i] + SKILL_REACH <= level then return false end
+        if level > 0 and result.skills[i] + SKILL_REACH <= level then return false end
     end
-    return r.keyItem == 0 or HasKeyItem(r.keyItem)
+    return r.keyItem == 0 or keyitems.has(r.keyItem)
 end
 
 local function AddRow(r, key, n, times)
@@ -344,7 +334,7 @@ local function AddRow(r, key, n, times)
     job.seen[uid] = true
     local list = job.rows[key]
     list[#list + 1] = {
-        r = r, uid = uid, name = Item(r.result).name, times = times, able = Able(r),
+        r = r, uid = uid, name = Item(r.result).name, times = times,
         slots = SlotsFreed(r, n, times, LEVEL[key]),
         withStorage = key == 'ready' and Times(job.stock[2], n) or nil,
     }
@@ -439,13 +429,14 @@ end
 
 local function BuildView()
     local ableOnly = options.ableOnly[1]
+    viewKeys = keyitems.version()
     local first, second = 'slots', 'times'
     if options.sortBy[1] == 'count' then first, second = second, first end
     view = {}
     for _, g in ipairs(GROUPS) do
         local list = {}
         for _, row in ipairs(result.rows[g.key]) do
-            if row.able or not ableOnly then list[#list + 1] = row end
+            if not ableOnly or Able(row.r) then list[#list + 1] = row end
         end
         table.sort(list, function(a, b)
             if a[first] ~= b[first] then return a[first] > b[first] end
@@ -493,7 +484,7 @@ local function DrawRow(row)
         end
         if r.keyItem > 0 then
             local name = AshitaCore:GetResourceManager():GetString('keyitems.names', r.keyItem)
-            imgui.TextColored(HasKeyItem(r.keyItem) and DIM or BAD, 'key item: ' .. tostring(name or r.keyItem))
+            imgui.TextColored(keyitems.has(r.keyItem) and DIM or BAD, 'key item: ' .. tostring(name or r.keyItem))
         end
 
         local need, per = {}, {}
@@ -553,6 +544,11 @@ local function DrawList()
         view, page = nil, 1
         settings.save()
     end
+    if not keyitems.known() then
+        imgui.PushStyleColor(ImGuiCol_Text, WARN)
+        imgui.TextWrapped('Key items not known yet - zone once, or recipes that need one stay hidden.')
+        imgui.PopStyleColor()
+    end
     Dim('sort by')
     imgui.SameLine()
     for i, s in ipairs({ { 'slots', 'slots freed' }, { 'count', 'how many' } }) do
@@ -565,7 +561,7 @@ local function DrawList()
     end
     imgui.Separator()
 
-    if view == nil then BuildView() end
+    if view == nil or viewKeys ~= keyitems.version() then BuildView() end
     for i, g in ipairs(GROUPS) do
         if imgui.RadioButton(('%s (%i)###group%i'):format(g.label, #view[g.key], i), group == g.key) then
             group, page = g.key, 1
@@ -630,11 +626,14 @@ end
 -- events
 --------------------------------------------------------------------------------
 
+keyitems.configure(Dir())
+
 settings.register('settings', 'settings_update', function(s)
     if s ~= nil then options = s end
 end)
 
 ashita.events.register('d3d_present', 'present_cb', function()
+    keyitems.tick()
     Tick()
     if not isOpen[1] then return end
     imgui.SetNextWindowSize({ 540, 560 }, ImGuiCond_FirstUseEver)
@@ -645,17 +644,15 @@ end)
 
 -- watches zoning and bag changes; never blocks or alters a packet
 ashita.events.register('packet_in', 'packet_in_cb', function(e)
+    keyitems.packet_in(e)
     local id = e.id
     if id == 0x00B then
         Snapshot()               -- leaving the zone / logging out: the bags are still intact here
     elseif id == 0x00A then
         loading, loadT, finishT = true, os.clock(), nil
-        kiTables = {}
     elseif id >= 0x01D and id <= 0x020 then
         bagPacketT = os.clock()
         if loading and id == 0x01D then finishT = bagPacketT end
-    elseif id == 0x055 and #e.data >= 134 then
-        kiTables[e.data:byte(133) + e.data:byte(134) * 256] = e.data:sub(5, 68)
     end
 end)
 
@@ -668,5 +665,6 @@ end)
 
 ashita.events.register('unload', 'unload_cb', function()
     settings.save()
+    keyitems.flush()
     Snapshot()
 end)

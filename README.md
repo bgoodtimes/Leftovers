@@ -32,6 +32,8 @@ or **how many** you can make.
 
 - Recipes 14 or more levels above your skill, or missing a key item, are hidden
   unless you untick the filter.
+- Key items are only announced when you zone, so **zone once** on each character
+  the first time. After that they are remembered.
 - Each count stands alone: two recipes that share an ingredient can't both be
   made in full.
 - Wardrobes and items up for sale in your bazaar are not counted.
@@ -47,7 +49,7 @@ Items that can't be delivered are shown but not counted. Some items can only be
 sent within one account, so tick **different account** where that applies.
 
 Snapshots are plain text in `config/addons/leftovers/`. Delete a
-`bags_<Name>.txt` to forget that character.
+`bags_<Name>.txt` to forget that character. Key items are saved there too.
 
 ## License
 
